@@ -1,7 +1,18 @@
+const INDEX_FINGER_MCP = 5;
 const INDEX_FINGER_TIP = 8;
 const TRAIL_LENGTH = 28;
 const MIN_SEGMENT_PX = 4;
 const TRAIL_GRACE_FRAMES = 24;
+/** Extend blade past the fingertip along MCP→tip, as a fraction of that segment length. */
+const BLADE_EXTEND_RATIO = 0.45;
+/** Min MCP→tip length (px) before using last known finger direction. */
+const MIN_BLADE_DIRECTION_PX = 14;
+/** Fallback extension (px) when only the tip is reliable. */
+const BLADE_FALLBACK_EXTEND_PX = 40;
+/** EMA blend toward new samples (higher = snappier, lower = smoother). */
+const SMOOTH_ALPHA = 0.42;
+/** Faster blend after a brief tracking gap to re-lock on the hand. */
+const SMOOTH_ALPHA_RECONNECT = 0.58;
 
 const GRAVITY = 480;
 const MAX_FRUITS = 5;
@@ -29,8 +40,75 @@ const canvas = document.getElementById("overlay");
 const ctx = canvas.getContext("2d");
 const statusEl = document.getElementById("status");
 
-/** @type {Map<string, { points: { x: number, y: number }[], missedFrames: number }>} */
+/** @type {Map<string, HandBladeState>} */
 const bladeTrails = new Map();
+
+/**
+ * @typedef {Object} HandBladeState
+ * @property {{ x: number, y: number }[]} points
+ * @property {number} missedFrames
+ * @property {number | null} smoothX
+ * @property {number | null} smoothY
+ * @property {number | null} lastDirX
+ * @property {number | null} lastDirY
+ */
+
+function createHandState() {
+  return {
+    points: [],
+    missedFrames: 0,
+    smoothX: null,
+    smoothY: null,
+    lastDirX: null,
+    lastDirY: null,
+  };
+}
+
+/** Raw blade tip: extend along index MCP (#5) → tip (#8). */
+function computeRawBladePoint(landmarks, width, height, state) {
+  const mcp = landmarks[INDEX_FINGER_MCP];
+  const tip = landmarks[INDEX_FINGER_TIP];
+  const tipX = tip.x * width;
+  const tipY = tip.y * height;
+  const mcpX = mcp.x * width;
+  const mcpY = mcp.y * height;
+  const dx = tipX - mcpX;
+  const dy = tipY - mcpY;
+  const len = Math.hypot(dx, dy);
+
+  if (len >= MIN_BLADE_DIRECTION_PX) {
+    const invLen = 1 / len;
+    state.lastDirX = dx * invLen;
+    state.lastDirY = dy * invLen;
+    const extend = len * BLADE_EXTEND_RATIO;
+    return {
+      x: tipX + state.lastDirX * extend,
+      y: tipY + state.lastDirY * extend,
+    };
+  }
+
+  if (state.lastDirX != null && state.lastDirY != null) {
+    return {
+      x: tipX + state.lastDirX * BLADE_FALLBACK_EXTEND_PX,
+      y: tipY + state.lastDirY * BLADE_FALLBACK_EXTEND_PX,
+    };
+  }
+
+  return { x: tipX, y: tipY };
+}
+
+function smoothBladePoint(state, raw, reconnect) {
+  if (state.smoothX == null || state.smoothY == null) {
+    state.smoothX = raw.x;
+    state.smoothY = raw.y;
+    return { x: raw.x, y: raw.y };
+  }
+
+  const alpha = reconnect ? SMOOTH_ALPHA_RECONNECT : SMOOTH_ALPHA;
+  state.smoothX += alpha * (raw.x - state.smoothX);
+  state.smoothY += alpha * (raw.y - state.smoothY);
+  return { x: state.smoothX, y: state.smoothY };
+}
 
 /** @type {{ x: number, y: number, vx: number, vy: number, radius: number, color: object }[]} */
 const fruits = [];
@@ -383,20 +461,25 @@ hands.onResults((results) => {
     for (let i = 0; i < results.multiHandLandmarks.length; i++) {
       const landmarks = results.multiHandLandmarks[i];
       const handId = getHandId(results.multiHandedness, i);
-      const tip = landmarks[INDEX_FINGER_TIP];
-      const x = tip.x * canvas.width;
-      const y = tip.y * canvas.height;
 
       seenThisFrame.add(handId);
 
       let state = bladeTrails.get(handId);
       if (!state) {
-        state = { points: [], missedFrames: 0 };
+        state = createHandState();
         bladeTrails.set(handId, state);
       }
 
       const reconnect = state.missedFrames > 0;
       state.missedFrames = 0;
+
+      const raw = computeRawBladePoint(
+        landmarks,
+        canvas.width,
+        canvas.height,
+        state
+      );
+      const { x, y } = smoothBladePoint(state, raw, reconnect);
       pushTrailPoint(state.points, x, y, reconnect);
       lastFingertips.push({ x, y });
     }
